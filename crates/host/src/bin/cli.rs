@@ -60,6 +60,14 @@ struct ProveCommand {
     /// Receipt type: composite is fastest, succinct is compressed, groth16 is for on-chain verification.
     #[arg(long, value_enum, default_value_t = ProofKind::Composite)]
     receipt_kind: ProofKind,
+
+    /// Export a locally verified RISC Zero Receipt (bincode 1, fixed integers).
+    #[arg(long)]
+    receipt_out: Option<PathBuf>,
+
+    /// Time Composite proving and subsequent Succinct compression independently.
+    #[arg(long)]
+    split_compression: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -145,14 +153,40 @@ async fn main() -> anyhow::Result<()> {
     info!("Host validation successful");
     println!("[TIMING] 2. 验证区块: {:.3}s", validate_elapsed.as_secs_f64());
 
-    if let Commands::Prove(ProveCommand { segment_po2, receipt_kind }) = cli.command {
+    if let Commands::Prove(ProveCommand {
+        segment_po2, receipt_kind, receipt_out, split_compression,
+    }) = cli.command
+    {
+        ensure!(
+            !split_compression || receipt_kind == ProofKind::Succinct,
+            "--split-compression requires --receipt-kind succinct"
+        );
+        let opts = if split_compression {
+            ProverOpts::composite()
+        } else {
+            receipt_kind.prover_opts()
+        };
         // 证明生成开始时刻
         let t_prove = std::time::Instant::now();
         let (receipt, image_id, stats) = processor
-            .prove_with_opts(input, segment_po2, receipt_kind.prover_opts())
+            .prove_with_opts(input, segment_po2, opts)
             .instrument(info_span!("prove"))
             .await
             .context("proving failed")?;
+        let receipt = if split_compression {
+            let composite_us = t_prove.elapsed().as_micros();
+            let composite_bytes = bincode::serialized_size(&receipt)?;
+            let start = std::time::Instant::now();
+            let compressed = risc0_zkvm::default_prover()
+                .compress(&ProverOpts::succinct(), &receipt)
+                .context("succinct compression failed")?;
+            let compress_us = start.elapsed().as_micros();
+            ensure!(matches!(compressed.inner, risc0_zkvm::InnerReceipt::Succinct(_)));
+            println!("composite_us={composite_us} compress_us={compress_us} composite_bytes={composite_bytes}");
+            compressed
+        } else {
+            receipt
+        };
         let prove_elapsed = t_prove.elapsed();
         println!("[TIMING] 证明类型: {receipt_kind:?}");
         println!("[TIMING] 3. 生成证明: {:.3}s", prove_elapsed.as_secs_f64());
@@ -176,6 +210,12 @@ async fn main() -> anyhow::Result<()> {
         let proven_hash =
             B256::try_from(receipt.journal.as_ref()).context("failed to decode journal")?;
         ensure!(proven_hash == block_hash, "journal output mismatch");
+        if let Some(path) = receipt_out {
+            use std::io::Write;
+            let bytes = bincode::serialize(&receipt)?;
+            fs::File::create_new(path)?.write_all(&bytes)?;
+            println!("receipt_bytes={} image_id={image_id:?}", bytes.len());
+        }
         info!(%block_hash, "Proving successful");
 
         // 总时长
